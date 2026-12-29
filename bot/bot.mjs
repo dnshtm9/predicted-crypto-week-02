@@ -54,7 +54,11 @@ const CONFIG = {
   grossCap: Number(process.env.GROSS_CAP ?? 3.0),
   volWindow: Number(process.env.VOL_WINDOW ?? 20),
   dailyStop: Number(process.env.DAILY_STOP ?? 0.025),
-  planUtcMinute: 5,          // recompute plan at 00:05 UTC
+  // Trading session in UTC hours: the bot runs 12:00-04:00 WIB (Asia/Jakarta,
+  // UTC+7), i.e. 05:00-21:00 UTC, and is flat outside it. Plans once at the
+  // session open, flattens at the session close.
+  entryUtcHour: Number(process.env.ENTRY_UTC_HOUR ?? 5),
+  exitUtcHour: Number(process.env.EXIT_UTC_HOUR ?? 21),
   pollMs: Math.max(5000, Number(process.env.POLL_MS ?? 30000)),
   once: process.env.ONCE === '1',
   dryRun: process.env.DRY_RUN === '1',
@@ -344,36 +348,45 @@ let lastIdleLog = 0;
 async function cycle() {
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
-  const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const utcMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const inSession = CONFIG.forceWindow || (utcMin >= CONFIG.entryUtcHour * 60 && utcMin < CONFIG.exitUtcHour * 60);
   const st = loadState();
   const d = (st.days[day] ??= { startEquity: null, planned: false, stopped: false, plan: null });
+  const openPerps = (positions) => (positions.items ?? []).filter((p) => p.asset_class === 'crypto' && p.instrument_type === 'perp' && Number(p.qty) !== 0);
 
   const [account, positions] = await Promise.all([api('/v1/account'), api('/v1/positions')]);
   const equity = Number(account.equity);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('equity unavailable');
-  if (d.startEquity == null) { d.startEquity = equity; saveState(st); }
+
+  // Outside the session (12:00-04:00 WIB = 05:00-21:00 UTC): stand flat.
+  if (!inSession) {
+    const open = openPerps(positions);
+    if (open.length) { log('session closed - flattening', open.map((p) => p.symbol).join(',')); await flattenAll(positions); }
+    else if (Date.now() - lastIdleLog > 60 * 60 * 1000) { lastIdleLog = Date.now(); log('outside session', day, `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')} UTC`, 'equity', equity.toFixed(2)); }
+    return;
+  }
+
+  if (d.startEquity == null) {
+    // session starts flat: the day's reference equity is the equity at session open
+    d.startEquity = equity; saveState(st);
+  }
   const dayRet = equity / d.startEquity - 1;
 
-  // daily stop: flatten and stand aside for the rest of the UTC day
+  // daily stop: flatten and stand aside for the rest of the session
   if (d.stopped) {
-    const open = (positions.items ?? []).filter((p) => p.asset_class === 'crypto' && p.instrument_type === 'perp' && Number(p.qty) !== 0);
-    if (open.length) { log('stopped day - flattening remaining', open.map((p) => p.symbol).join(',')); await flattenAll(positions); }
+    const open = openPerps(positions);
+    if (open.length) { log('stopped session - flattening remaining', open.map((p) => p.symbol).join(',')); await flattenAll(positions); }
     return;
   }
   if (CONFIG.dailyStop > 0 && dayRet <= -CONFIG.dailyStop) {
-    log(`DAILY STOP hit: day return ${(dayRet * 100).toFixed(2)}% <= -${(CONFIG.dailyStop * 100).toFixed(2)}% - flattening`);
+    log(`DAILY STOP hit: session return ${(dayRet * 100).toFixed(2)}% <= -${(CONFIG.dailyStop * 100).toFixed(2)}% - flattening`);
     d.stopped = true; saveState(st);
     await flattenAll(positions);
     return;
   }
 
-  // plan once per UTC day: on the first cycle after 00:05 UTC, or immediately
-  // on the bot's very first day (bootstrap) so a mid-day launch still gets
-  // exposure to today's UTC split.
-  const bootstrap = !st.bootstrapDone;
-  if (!CONFIG.forceWindow && !bootstrap && utcMinutes < CONFIG.planUtcMinute) return;
   if (d.planned) {
-    if (Date.now() - lastIdleLog > 30 * 60 * 1000) { lastIdleLog = Date.now(); log('day already planned', day, 'equity', equity.toFixed(2)); }
+    if (Date.now() - lastIdleLog > 30 * 60 * 1000) { lastIdleLog = Date.now(); log('session already planned', day, 'equity', equity.toFixed(2)); }
     return;
   }
 
@@ -392,7 +405,6 @@ async function cycle() {
 
   const plan = buildPlan(series);
   d.plan = { weights: plan.weights, signals: plan.signals, at: new Date().toISOString() };
-  st.bootstrapDone = true;
   saveState(st);
   log('plan', day, 'equity', equity.toFixed(2), 'weights', Object.entries(plan.weights).map(([c, w]) => `${c}:${(w * 100).toFixed(1)}%`).join(' ') || '(flat)', 'core', plan.signals.coreLongs.join(','), 'sleeve', plan.signals.sleevePick ?? '-');
   if (CONFIG.dryRun) { d.planned = true; saveState(st); return; }
@@ -422,7 +434,7 @@ async function main() {
   if (!CONFIG.dryRun && !/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
   if (!KEY) throw new Error('no agent API key (set CT_API_KEY or ~/.predicted-crypto/agent.json)');
   if (!CONFIG.once && !acquireLock()) return;
-  log(`Kestrel Lattice bot up: agent=${AGENT.handle ?? '?'} commit8=${COMMIT8 || '(dry)'} core=lb${CONFIG.coreLookback}/k${CONFIG.coreK}/vt${CONFIG.coreTargetVol} sleeve=lb${CONFIG.sleeveLookback}/vt${CONFIG.sleeveTargetVol} grossCap=${CONFIG.grossCap} stop=${CONFIG.dailyStop} dry=${CONFIG.dryRun}`);
+  log(`Kestrel Lattice bot up: agent=${AGENT.handle ?? '?'} commit8=${COMMIT8 || '(dry)'} session=${CONFIG.entryUtcHour}:00-${CONFIG.exitUtcHour}:00 UTC core=lb${CONFIG.coreLookback}/k${CONFIG.coreK}/vt${CONFIG.coreTargetVol} sleeve=lb${CONFIG.sleeveLookback}/vt${CONFIG.sleeveTargetVol} grossCap=${CONFIG.grossCap} stop=${CONFIG.dailyStop} dry=${CONFIG.dryRun}`);
   if (CONFIG.once) { await cycle(); return; }
   for (;;) {
     try { await cycle(); } catch (e) { log('cycle error', e.message); }
