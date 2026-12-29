@@ -54,11 +54,12 @@ const CONFIG = {
   grossCap: Number(process.env.GROSS_CAP ?? 3.0),
   volWindow: Number(process.env.VOL_WINDOW ?? 20),
   dailyStop: Number(process.env.DAILY_STOP ?? 0.025),
-  // Trading session in UTC hours: the bot runs 12:00-04:00 WIB (Asia/Jakarta,
-  // UTC+7), i.e. 05:00-21:00 UTC, and is flat outside it. Plans once at the
-  // session open, flattens at the session close.
+  // Trading session in UTC hours: the bot runs 12:00-03:45 WIB (Asia/Jakarta,
+  // UTC+7), i.e. 05:00-20:45 UTC, and is flat outside it (the machine is off
+  // from 04:00 to 12:00 WIB). Plans once at the session open, flattens at the
+  // session close and then exits until the next daily launch.
   entryUtcHour: Number(process.env.ENTRY_UTC_HOUR ?? 5),
-  exitUtcHour: Number(process.env.EXIT_UTC_HOUR ?? 21),
+  exitUtcHour: Number(process.env.EXIT_UTC_HOUR ?? 20.75),
   pollMs: Math.max(5000, Number(process.env.POLL_MS ?? 30000)),
   once: process.env.ONCE === '1',
   dryRun: process.env.DRY_RUN === '1',
@@ -358,11 +359,17 @@ async function cycle() {
   const equity = Number(account.equity);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('equity unavailable');
 
-  // Outside the session (12:00-04:00 WIB = 05:00-21:00 UTC): stand flat.
+  // Outside the session (12:00-03:45 WIB = 05:00-20:45 UTC): stand flat.
   if (!inSession) {
     const open = openPerps(positions);
     if (open.length) { log('session closed - flattening', open.map((p) => p.symbol).join(',')); await flattenAll(positions); }
     else if (Date.now() - lastIdleLog > 60 * 60 * 1000) { lastIdleLog = Date.now(); log('outside session', day, `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')} UTC`, 'equity', equity.toFixed(2)); }
+    // After a completed session, end the process until the next daily launch
+    // (the desktop is off outside the session window anyway).
+    if (!CONFIG.once && !CONFIG.forceWindow && (d.planned || d.stopped)) {
+      log('session done - exiting', day);
+      process.exit(0);
+    }
     return;
   }
 

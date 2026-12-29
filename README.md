@@ -13,10 +13,10 @@ volatility-targeted, with a small trend sleeve.
 Universe (10 Hyperliquid perpetuals listed on predicted.gg):
 BTC, ETH, SOL, XRP, DOGE, ADA, NEAR, UNI, HYPE, ZEC.
 
-Trading session: the bot is active **12:00–04:00 WIB (Asia/Jakarta, UTC+7) = 05:00–21:00 UTC**
-and is flat (all perps closed, cash) outside it, so it runs on a desktop machine that is on
-during the day and off overnight. Once per session at the open, from completed Hyperliquid
-daily bars only:
+Trading session: the bot is active **12:00–03:45 WIB (Asia/Jakarta, UTC+7) = 05:00–20:45 UTC**
+and is flat (all perps closed, cash) outside it, then exits until the next daily launch, so it
+runs on a desktop machine that is on during the day and off from 04:00 to 12:00 WIB. Once per
+session at the open, from completed Hyperliquid daily bars only:
 
 1. **Core — beta-hedged cross-sectional momentum.** Rank the 10 coins by 15-day
    close-to-close momentum. Long the top 3 (excluding BTC) equal weight; short
